@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { FRAME_BUDGET, FrameStream } from "../stream/framing.js";
+import { DISPATCH_BUDGET } from "../stream/dispatch.js";
 import { id, integer } from "./events.js";
 import { openProgram } from "./intake.js";
 
@@ -45,6 +46,59 @@ export async function readSource(source: Material, chunkSize: number, limit: num
     return { id: source.id, data: reader.finish() };
   } finally {
     await handle.close();
+  }
+}
+
+/**
+ * Read independent sources for same-day dispatch. The shared ceiling is 24 MiB
+ * across all streams, but one stream ending early never blocks the others:
+ * each reader keeps its own pending tail and diagnostic ledger.
+ */
+export async function readDispatchFiles(args: string[], chunkSize: number) {
+  integer(chunkSize, 1, 131072, "read chunk");
+  if (!args.length || args.length > 32) {
+    throw new RangeError("provide one through 32 streams");
+  }
+  const materials = args.map(location);
+  if (new Set(materials.map(row => row.id)).size !== materials.length) {
+    throw new RangeError("source identifier must be unique");
+  }
+  const handles = await Promise.all(materials.map(material =>
+    open(material.path, constants.O_RDONLY | constants.O_NONBLOCK)));
+  try {
+    const stats = await Promise.all(handles.map(handle => handle.stat({ bigint: true })));
+    if (stats.some(stat => !stat.isFile())) {
+      throw new RangeError("dispatch input is not a regular file");
+    }
+    const total = stats.reduce((sum, stat) => sum + stat.size, 0n);
+    if (total > BigInt(DISPATCH_BUDGET.bytes)) {
+      throw new RangeError("dispatch input budget exceeded");
+    }
+    const packets = [];
+    for (let i = 0; i < materials.length; i++) {
+      const handle = handles[i]!;
+      const before = stats[i]!;
+      const reader = new FrameStream(materials[i]!.id, DISPATCH_BUDGET.bytes);
+      const chunk = Buffer.alloc(chunkSize);
+      let offset = 0;
+      const known = Number(before.size);
+      while (offset < known) {
+        const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, known - offset), offset);
+        if (!bytesRead) {
+          throw new RangeError("source shortened while scanning");
+        }
+        reader.feed(chunk.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      const last = await handle.stat({ bigint: true });
+      if (last.size !== before.size || last.mtimeNs !== before.mtimeNs || last.ctimeNs !== before.ctimeNs) {
+        throw new RangeError("source changed while scanning");
+      }
+      packets.push(reader.finish());
+    }
+    return packets;
+  } finally {
+    await Promise.all(handles.map(handle => handle.close()));
   }
 }
 

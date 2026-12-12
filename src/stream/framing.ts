@@ -29,11 +29,22 @@ export interface Issue {
   kind: "unframed" | "header" | "size" | "body" | "terminator" | "truncated" | "budget";
   reference?: number;
 }
+export interface PendingFrame {
+  ordinal: number;
+  from: number;
+  to: number;
+  declared: number;
+  received: number;
+  stage: Exclude<Stage, "between">;
+}
 export interface FrameRead {
+  source: string;
   frames: Frame[];
   issues: Issue[];
   totalIssues: number;
   bytes: number;
+  capped: boolean;
+  pending: PendingFrame | null;
 }
 
 type Stage = "between" | "length" | "payload" | "terminator";
@@ -66,9 +77,12 @@ export class FrameStream {
   private issues: Issue[] = [];
   private totalIssues = 0;
 
-  constructor(private readonly source: string) {
+  constructor(private readonly source: string, private readonly ceiling: number = FRAME_BUDGET.bytes) {
     if (!/^[a-z][a-z0-9-]{0,47}$/.test(source)) {
       throw new RangeError("invalid source identifier");
+    }
+    if (!Number.isSafeInteger(ceiling) || ceiling < 1 || ceiling > FRAME_BUDGET.bytes * 2) {
+      throw new RangeError("invalid stream ceiling");
     }
   }
 
@@ -141,8 +155,8 @@ export class FrameStream {
     if (this.settled) {
       throw new Error("stream already closed");
     }
-    const remaining = FRAME_BUDGET.bytes - this.offset;
-    const size = Math.min(chunk.byteLength, remaining);
+    const remaining = this.ceiling - this.offset;
+    const size = Math.min(chunk.byteLength, Math.max(0, remaining));
     if (!this.limit) {
       for (let i = 0; i < size && !this.limit;) {
         const at = this.offset + i;
@@ -193,11 +207,23 @@ export class FrameStream {
       throw new Error("stream already closed");
     }
     this.settled = true;
-    if (this.stage !== "between" && !this.limit) {
-      this.note("truncated", this.start, this.ordinal);
+    let pending: PendingFrame | null = null;
+    if (this.stage !== "between") {
+      if (!this.limit) {
+        this.note("truncated", this.start, this.ordinal);
+      }
+      pending = {
+        ordinal: this.ordinal,
+        from: this.start,
+        to: this.offset,
+        declared: this.stage === "length" ? 0 : this.length,
+        received: this.stage === "length" ? 0 : this.written,
+        stage: this.stage,
+      };
     }
     this.payload = null;
-    return { frames: this.frames, issues: this.issues, totalIssues: this.totalIssues, bytes: this.offset };
+    return { source: this.source, frames: this.frames, issues: this.issues, totalIssues: this.totalIssues,
+      bytes: this.offset, capped: this.limit, pending };
   }
 }
 

@@ -13,6 +13,8 @@ import { compareLanguages } from "./signs/localized.js";
 import { publishBoard, verifyBoard } from "./signs/edition.js";
 import { bundledDigest, selectedOrigins } from "./signs/distribution.js";
 import { editorHistory, issueRegister, routeHistory, shutdownReport } from "./signs/reports.js";
+import { publishDispatch, readDispatch, verifyDispatch } from "./stream/dispatch.js";
+import { readDispatchFiles } from "./program/files.js";
 
 const HELP = [
   "inventory CHUNK ID=PATH...",
@@ -36,6 +38,8 @@ const HELP = [
   "language CHUNK AREA LANG1 LANG2 LIMIT SOURCE...",
   "alerts CHUNK AREA VERSION FROM TO LIMIT SOURCE...",
   "closed CHUNK AREA STOP FROM TO SOURCE...",
+  "dispatch CHUNK RECEIPT? SOURCE...",
+  "verify-dispatch CHUNK RECEIPT SOURCE...",
 ].join("\n");
 
 function numeric(raw: string, min: number, max: number) {
@@ -156,6 +160,19 @@ export async function command(args: string[]) {
     }
     await writeFile(get(fields, 5), JSON.stringify(release) + "\n", { flag: "wx" });
     return { saved: true, edition: release };
+  }
+  if (verb === "dispatch" || verb === "verify-dispatch") {
+    const sourceArgs = fields.slice(verb === "dispatch" ? 1 : 1);
+    const packets = await readDispatchFiles(sourceArgs, chunk);
+    if (verb === "dispatch") {
+      const release = publishDispatch(packets);
+      if (fields.length > 1) {
+        await writeFile(get(fields, 0), JSON.stringify(release) + "\n", { flag: "wx" });
+      }
+      return { saved: fields.length > 1, dispatch: release };
+    }
+    const proof = await readDocument(get(fields, 0), 8 * 1024 * 1024);
+    return verifyDispatch(packets, proof);
   }
   throw new RangeError(HELP);
 }
